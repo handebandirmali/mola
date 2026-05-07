@@ -5,24 +5,23 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 from typing import Optional
 import pandas as pd
+import hashlib
+import pickle
+import os
+import time
 from config import get_settings
 
 settings = get_settings()
 
-# İleri İşlem fabrikası ana turnikeleri
-GIRIS_TERMINALLER = [
-    1013,   # ILERI ISLEM-URETIM T1 GIRIS
-    1015,   # ILERI ISLEM-PAKETLEME T1 GIRIS
-]
-CIKIS_TERMINALLER = [
-    1014,   # ILERI ISLEM-URETIM T1 CIKIS
-    1016,   # ILERI ISLEM-PAKETLEME T1 CIKIS
-]
+GIRIS_TERMINALLER = [1013, 1015]
+CIKIS_TERMINALLER = [1014, 1016]
 TUM_TERMINALLER = GIRIS_TERMINALLER + CIKIS_TERMINALLER
 
-# DÜZELTME #7: Her çağrıda yeni engine oluşturmak connection pool'u boşa harcıyordu.
-# Engine modül düzeyinde bir kez oluşturulur, sonraki çağrılarda aynı nesne döner.
 _engine: Optional[Engine] = None
+
+# Basit bellek önbelleği — aynı tarih aralığı tekrar istenirse DB'ye gitme
+_cache: dict = {}
+CACHE_TTL_SANIYE = 300  # 5 dakika
 
 
 def get_engine() -> Engine:
@@ -31,8 +30,10 @@ def get_engine() -> Engine:
         _engine = create_engine(
             settings.db_url,
             pool_pre_ping=True,
-            pool_size=5,
-            max_overflow=10,
+            pool_size=10,
+            max_overflow=20,
+            pool_timeout=30,
+            pool_recycle=1800,
         )
     return _engine
 
@@ -50,25 +51,37 @@ def test_connection() -> bool:
 def fetch_raw_records(start_date: str, end_date: str) -> pd.DataFrame:
     """
     Pool ve Sicil tablolarından ham giriş/çıkış kayıtlarını çeker.
-    Gece yarısı geçişi için bitiş tarihine 1 gün eklenir.
+    Sonuçlar 5 dakika önbellekte tutulur — aynı tarih tekrar istenirse DB'ye gitmez.
     """
+    cache_key = f"{start_date}_{end_date}"
+    now = time.time()
+
+    # Önbellekte varsa döndür
+    if cache_key in _cache:
+        df_cached, ts = _cache[cache_key]
+        if now - ts < CACHE_TTL_SANIYE:
+            return df_cached.copy()
+
     query = """
         SELECT
             p.SicilID,
             s.Ad,
             s.Soyad,
-            ISNULL(g.Ad, 'BİLİNMEYEN GÖREV') AS Gorev,
+            ISNULL(g.Ad, N'BİLİNMEYEN GÖREV') AS Gorev,
             p.TerminalID,
             p.EventTime
-        FROM Pool p
-        INNER JOIN Sicil s ON s.ID = p.SicilID
-        LEFT JOIN cbo_Gorev g ON g.ID = s.Gorev
+        FROM Pool p WITH (NOLOCK)
+        INNER JOIN Sicil s WITH (NOLOCK) ON s.ID = p.SicilID
+        LEFT JOIN cbo_Gorev g WITH (NOLOCK) ON g.ID = s.Gorev
         WHERE
-            CAST(p.EventTime AS DATE) BETWEEN :start_date AND :end_date
+            p.EventTime >= CAST(:start_date AS DATETIME)
+            AND p.EventTime < DATEADD(day, 1, CAST(:end_date AS DATETIME))
             AND p.TerminalID IN (1013,1014,1015,1016)
             AND (p.Deleted IS NULL OR p.Deleted = 0)
         ORDER BY p.SicilID, p.EventTime
+        OPTION (RECOMPILE)
     """
+
     engine = get_engine()
     with engine.connect() as conn:
         df = pd.read_sql(
@@ -86,7 +99,6 @@ def fetch_raw_records(start_date: str, end_date: str) -> pd.DataFrame:
         "TerminalID": "GirisCikisTipi",
     })
 
-    # Tek sayı terminal = Giriş (1), Çift sayı terminal = Çıkış (2)
     def terminal_tip(tid):
         if tid in GIRIS_TERMINALLER:
             return 1
@@ -97,5 +109,13 @@ def fetch_raw_records(start_date: str, end_date: str) -> pd.DataFrame:
     df["GirisCikisTipi"] = df["GirisCikisTipi"].apply(terminal_tip)
     df = df.dropna(subset=["GirisCikisTipi"])
     df["GirisCikisTipi"] = df["GirisCikisTipi"].astype(int)
+
+    # Önbelleğe al
+    _cache[cache_key] = (df.copy(), now)
+    # Önbellek fazla büyümesin — 20'den fazla giriş varsa eskiyi temizle
+    if len(_cache) > 20:
+        eskiler = sorted(_cache.items(), key=lambda x: x[1][1])
+        for k, _ in eskiler[:5]:
+            del _cache[k]
 
     return df

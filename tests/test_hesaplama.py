@@ -40,7 +40,7 @@ def test_gece_vardiyasi():
 
 
 def test_mola_normal_cikis():
-    """Normal çıkış (16:10 — vardiya bitişi) → mesai yok → limit 40 dk."""
+    """Normal çıkış (16:10 — vardiya bitişi) → mesai yok → limit 45 dk."""
     df = ornek_df([
         (3, "Mehmet", "Kaya", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00", 1),
         (3, "Mehmet", "Kaya", "PAKETLEME İŞÇİSİ", "2025-02-19 09:30", 2),
@@ -50,8 +50,8 @@ def test_mola_normal_cikis():
     islenmis = ham_veri_isle(df)
     sonuclar = mola_hesapla(islenmis)
     assert sonuclar[0].mola_dk == 90
-    assert sonuclar[0].izin_verilen_mola_dk == 40
-    assert sonuclar[0].asim_dk == 50
+    assert sonuclar[0].izin_verilen_mola_dk == 45
+    assert sonuclar[0].asim_dk == 45
 
 
 def test_mola_mesai_cikis():
@@ -118,15 +118,15 @@ def test_cift_okutma_sinir():
 
 
 def test_gorev_limitleri():
-    """Tüm görevler için temel limit 40 dk — vardiya bazlı hesaplanıyor."""
-    assert gorev_mola_limiti("PAKETLEME İŞÇİSİ") == 40
-    assert gorev_mola_limiti("ÖN TASNİF İŞÇİ") == 40
-    assert gorev_mola_limiti("KALİTE GÜVENCE ELEMANI") == 40
-    assert gorev_mola_limiti("BİLİNMEYEN GÖREV") == 40
+    """Tüm görevler için temel limit 45 dk — vardiya bazlı hesaplanıyor."""
+    assert gorev_mola_limiti("PAKETLEME İŞÇİSİ") == 45
+    assert gorev_mola_limiti("ÖN TASNİF İŞÇİ") == 45
+    assert gorev_mola_limiti("KALİTE GÜVENCE ELEMANI") == 45
+    assert gorev_mola_limiti("BİLİNMEYEN GÖREV") == 45
 
 
 def test_vardiya_normal_cikis():
-    """Vardiya bitişi + 30 dk tolerans içi çıkış → mesai yok → 40 dk limit."""
+    """Vardiya bitişi + 30 dk tolerans içi çıkış → mesai yok → 45 dk limit."""
     from core.models import vardiya_bul, mola_limiti_hesapla
     from datetime import datetime
     giris = datetime(2025, 2, 19, 8, 0)
@@ -135,7 +135,7 @@ def test_vardiya_normal_cikis():
         cikis = datetime(2025, 2, 19, h, m)
         v = vardiya_bul(giris)
         assert v is not None and v["ad"] == "Sabah"
-        assert mola_limiti_hesapla(cikis, v) == 40, f"{cikis_saat} mesai sayılmamalı"
+        assert mola_limiti_hesapla(cikis, v) == 45, f"{cikis_saat} mesai sayılmamalı"
 
 
 def test_vardiya_mesai_cikis():
@@ -166,7 +166,7 @@ def test_ogle_vardiyasi_mesai():
     assert mola_limiti_hesapla(cikis_mesai, v) == 60
     # 00:45 — eşikten önce → normal
     cikis_normal = datetime(2025, 2, 20, 0, 45)
-    assert mola_limiti_hesapla(cikis_normal, v) == 40
+    assert mola_limiti_hesapla(cikis_normal, v) == 45
 
 
 def test_cok_gunluk_sonuc_dict():

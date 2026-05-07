@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 import httpx
+import plotly.express as px
+import numpy as np
 from datetime import date, timedelta
 
 API_URL = "http://localhost:8000"
@@ -156,7 +158,7 @@ def detay_html(kisi: dict, hareketler: list) -> str:
         elif h.get("stip") == "calisma":
             cizgi_cls = "tl-cizgi-calisma"
         elif h.get("stip") == "mola":
-            cizgi_cls = "tl-cizgi-asim" if h.get("sure", 0) + toplam_mola > kisi["izin_verilen_mola_dk"] else "tl-cizgi-mola"
+            cizgi_cls = "tl-cizgi-mola"
         elif is_cift:
             cizgi_cls = "tl-cizgi-cift"
         else:
@@ -173,9 +175,7 @@ def detay_html(kisi: dict, hareketler: list) -> str:
                 sure_html = f'<span class="tl-sure-calisma">{dk_fmt(sure)} çalışma</span>'
             elif h["stip"] == "mola":
                 toplam_mola += sure
-                cls = "tl-sure-asim" if toplam_mola > kisi["izin_verilen_mola_dk"] else "tl-sure-mola"
-                uyari = " ⚠" if toplam_mola > kisi["izin_verilen_mola_dk"] else ""
-                sure_html = f'<span class="{cls}">{dk_fmt(sure)} mola{uyari}</span>'
+                sure_html = f'<span class="tl-sure-mola">{dk_fmt(sure)} mola</span>'
 
         html += f"""<div class="tl-satir">
           <div class="tl-sol">{nokta}<div class="tl-cizgi {cizgi_cls}"></div></div>
@@ -231,23 +231,11 @@ with st.sidebar:
     st.markdown("<div style='text-align:center;opacity:0.4;font-size:12px;margin:-6px 0'>—</div>", unsafe_allow_html=True)
     bitis = st.date_input("Bitiş", value=bugun, label_visibility="collapsed")
 
-    # Tarih değişince görev listesini yeniden çek
+    # Görev listesi artık analiz sonucundan doldurulur — tarih değişince sıfırla
     tarih_key = f"{baslangic}_{bitis}"
     if st.session_state.get("_gorev_tarih_key") != tarih_key:
-        try:
-            r_gorev = httpx.post(
-                f"{API_URL}/gorevler",
-                json={"baslangic_tarih": str(baslangic), "bitis_tarih": str(bitis)},
-                timeout=10,
-            )
-            if r_gorev.status_code == 200:
-                st.session_state["_tum_gorevler"] = r_gorev.json()
-            else:
-                st.session_state["_tum_gorevler"] = []
-        except Exception:
-            st.session_state["_tum_gorevler"] = []
         st.session_state["_gorev_tarih_key"] = tarih_key
-        # Tarih değişince checkbox state'lerini sıfırla (tümü seçili)
+        st.session_state["_tum_gorevler"] = []
         for k in list(st.session_state.keys()):
             if k.startswith("_gorev_") and k != "_gorev_tarih_key":
                 del st.session_state[k]
@@ -279,9 +267,11 @@ with st.sidebar:
                 st.checkbox(g, key=key)
 
         secili_gorevler = [g for g in tum_gorevler if st.session_state.get(f"_gorev_{g}", True)]
+        if not secili_gorevler:
+            secili_gorevler = None
     else:
         secili_gorevler = None
-        st.caption("Görev listesi yüklenemedi — API bağlı mı?")
+        st.caption("İlk analizden sonra görev filtresi burada görünecek.")
 
     st.markdown("<br>", unsafe_allow_html=True)
     analiz_btn = st.button("Analizi Başlat", type="primary", use_container_width=True)
@@ -300,66 +290,46 @@ st.markdown("## 🏭 PDKS Mola Analizi")
 st.caption("Meyer PDKS · Otomatik mola aşımı ve çift okutma tespiti")
 
 # ---------- Analiz ----------
-def _tarih_parcala(bas, bit, parca_gun=7):
-    """Tarih aralığını parca_gun'lük dilimlere böler."""
-    from datetime import timedelta
-    parcalar = []
-    t = bas
-    while t <= bit:
-        parca_bitis = min(t + timedelta(days=parca_gun - 1), bit)
-        parcalar.append((str(t), str(parca_bitis)))
-        t = parca_bitis + timedelta(days=1)
-    return parcalar
-
 if analiz_btn:
-    if not secili_gorevler:
-        st.warning("En az bir görev seçmelisiniz.")
-        st.stop()
-    gonder_gorevler = None if (tum_gorevler and set(secili_gorevler) == set(tum_gorevler)) else secili_gorevler
+    # Görev listesi henüz dolmamışsa tümünü çek (None = filtre yok)
+    gonder_gorevler = None if (not tum_gorevler or set(secili_gorevler) == set(tum_gorevler)) else secili_gorevler
 
-    parcalar = _tarih_parcala(baslangic, bitis, parca_gun=7)
-    tum_veriler = []
-    hata = None
-
-    progress = st.progress(0, text="Veriler çekiliyor...")
-    for i, (p_bas, p_bit) in enumerate(parcalar):
-        progress.progress((i) / len(parcalar), text=f"Hafta {i+1}/{len(parcalar)} çekiliyor... ({p_bas} – {p_bit})")
+    with st.spinner("Veriler çekiliyor..."):
         try:
             r = httpx.post(
                 f"{API_URL}/analiz",
                 json={
-                    "baslangic_tarih": p_bas,
-                    "bitis_tarih": p_bit,
+                    "baslangic_tarih": str(baslangic),
+                    "bitis_tarih": str(bitis),
                     "secili_gorevler": gonder_gorevler,
                 },
-                timeout=60,
+                timeout=300,
             )
-            if r.status_code == 200:
-                tum_veriler.extend(r.json())
-            elif r.status_code != 404:  # 404 = o haftada kayıt yok, normal
-                hata = f"API hatası ({p_bas}): {r.json().get('detail', r.status_code)}"
-                break
+            r.raise_for_status()
+            veriler = r.json()
+        except httpx.HTTPStatusError as e:
+            st.error(f"API hatası: {e.response.json().get('detail', str(e))}")
+            st.stop()
         except Exception as e:
-            hata = f"Bağlantı hatası ({p_bas}): {e}"
-            break
+            st.error(f"Bağlantı hatası: {e}")
+            st.stop()
 
-    progress.progress(1.0, text="Tamamlandı.")
-
-    if hata:
-        st.error(hata)
-        st.stop()
-
-    if not tum_veriler:
-        st.warning("Belirtilen tarih aralığında kayıt bulunamadı.")
-        st.stop()
-
-    veriler = tum_veriler
     df = pd.DataFrame(veriler)
     st.session_state["veriler"] = veriler
     st.session_state["df"] = df
     st.session_state["baslangic"] = str(baslangic)
     st.session_state["bitis"] = str(bitis)
     st.session_state["secili_gorevler"] = gonder_gorevler
+
+    # Görev listesini analiz sonucundan çıkar — ayrı DB sorgusu gerekmez
+    gorevler_yeni = sorted({v["gorev"] for v in veriler if v.get("gorev")})
+    onceki_gorevler = st.session_state.get("_tum_gorevler", [])
+    if set(gorevler_yeni) != set(onceki_gorevler):
+        st.session_state["_tum_gorevler"] = gorevler_yeni
+        for k in list(st.session_state.keys()):
+            if k.startswith("_gorev_") and k != "_gorev_tarih_key":
+                del st.session_state[k]
+        st.rerun()  # Sidebar'ı güncelle
 
 if "df" not in st.session_state:
     st.markdown("""
@@ -374,7 +344,7 @@ if "df" not in st.session_state:
 df = st.session_state["df"]
 veriler = st.session_state["veriler"]
 
-tab1, tab2, tab3, tab4 = st.tabs(["📋 Analiz", "👤 Kişi Özeti", "📊 Görev Özeti", "📈 Grafik"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["📋 Analiz", "👤 Kişi Özeti", "📊 Görev Özeti", "📈 Grafik", "🔵 Grup Analizi"])
 
 with tab1:
     c1, c2, c3, c4, c5 = st.columns(5)
@@ -472,78 +442,69 @@ with tab1:
     st.markdown("**Giriş / Çıkış Detayı**")
     st.caption("Tablodaki bir satıra tıklayın.")
 
-    secim = st.dataframe(
-        df_tablo.style.apply(satir_rengi, axis=1),
-        use_container_width=True,
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="detay_tablo",
-    )
+    @st.fragment
+    def tablo_ve_detay(df_tablo_frag, veriler_frag):
+        secim = st.dataframe(
+            df_tablo_frag.style.apply(satir_rengi, axis=1),
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="detay_tablo",
+        )
 
-    secilen_satirlar = secim.selection.rows if secim.selection else []
-    if secilen_satirlar:
-        secilen_idx = secilen_satirlar[0]
-        secilen = df_tablo.iloc[secilen_idx]["Ad Soyad"]
-        kisi_data = next((v for v in veriler if v["ad_soyad"] == secilen), None)
-        if kisi_data:
-            hareketler = kisi_data.get("hareketler", [])
-            if not hareketler:
-                st.info("Bu kişi için hareket kaydı bulunamadı.")
-            else:
-                html = f'<div class="detay-panel"><div class="detay-baslik">Giriş / Çıkış Hareketleri — {secilen}</div>'
-                html += detay_html(kisi_data, hareketler)
-                html += "</div>"
-                st.markdown(html, unsafe_allow_html=True)
-    else:
-        st.markdown("<div style='opacity:0.4;font-size:13px;margin-top:4px'>Detay görmek için tabloda bir satıra tıklayın.</div>", unsafe_allow_html=True)
+        secilen_satirlar = secim.selection.rows if secim.selection else []
+        if secilen_satirlar:
+            secilen_idx   = secilen_satirlar[0]
+            secilen_ad    = df_tablo_frag.iloc[secilen_idx]["Ad Soyad"]
+            secilen_tarih = df_tablo_frag.iloc[secilen_idx].get("Tarih", None)
+
+            # ad_soyad + tarih ile eşleştir — aylık veride aynı kişinin farklı günlerini doğru göster
+            kisi_data = next(
+                (v for v in veriler_frag if v["ad_soyad"] == secilen_ad and v.get("tarih") == secilen_tarih),
+                None,
+            )
+            # Tarih eşleşmezse (eski veri yapısı) sadece ada göre dön
+            if kisi_data is None:
+                kisi_data = next((v for v in veriler_frag if v["ad_soyad"] == secilen_ad), None)
+
+            if kisi_data:
+                hareketler = kisi_data.get("hareketler", [])
+                tarih_etiket = f" — {secilen_tarih}" if secilen_tarih and secilen_tarih != "—" else ""
+                if not hareketler:
+                    st.info("Bu kişi için hareket kaydı bulunamadı.")
+                else:
+                    html = f'<div class="detay-panel"><div class="detay-baslik">Giriş / Çıkış Hareketleri — {secilen_ad}{tarih_etiket}</div>'
+                    html += detay_html(kisi_data, hareketler)
+                    html += "</div>"
+                    st.markdown(html, unsafe_allow_html=True)
+        else:
+            st.markdown("<div style='opacity:0.4;font-size:13px;margin-top:4px'>Detay görmek için tabloda bir satıra tıklayın.</div>", unsafe_allow_html=True)
+
+    tablo_ve_detay(df_tablo, veriler)
 
     st.divider()
 
-    col1, col2 = st.columns(2)
-    with col1:
-        try:
-            r_detay = httpx.post(
-                f"{API_URL}/analiz/excel-detay",
-                json={
-                    "baslangic_tarih": st.session_state["baslangic"],
-                    "bitis_tarih": st.session_state["bitis"],
-                    "secili_gorevler": st.session_state.get("secili_gorevler"),
-                },
-                timeout=180,
+    try:
+        r_ozet = httpx.post(
+            f"{API_URL}/analiz/excel",
+            json={
+                "baslangic_tarih": st.session_state["baslangic"],
+                "bitis_tarih": st.session_state["bitis"],
+                "secili_gorevler": st.session_state.get("secili_gorevler"),
+            },
+            timeout=180,
+        )
+        if r_ozet.status_code == 200:
+            st.download_button(
+                label="📊 Özet Excel",
+                data=r_ozet.content,
+                file_name=f"mola_ozet_{st.session_state['baslangic']}_{st.session_state['bitis']}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
             )
-            if r_detay.status_code == 200:
-                st.download_button(
-                    label="📥 Detaylı Excel (İK Formatı)",
-                    data=r_detay.content,
-                    file_name=f"mola_detay_{st.session_state['baslangic']}_{st.session_state['bitis']}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                )
-        except Exception:
-            st.warning("Detaylı Excel oluşturulamadı.")
-
-    with col2:
-        try:
-            r_ozet = httpx.post(
-                f"{API_URL}/analiz/excel",
-                json={
-                    "baslangic_tarih": st.session_state["baslangic"],
-                    "bitis_tarih": st.session_state["bitis"],
-                    "secili_gorevler": st.session_state.get("secili_gorevler"),
-                },
-                timeout=180,
-            )
-            if r_ozet.status_code == 200:
-                st.download_button(
-                    label="📊 Özet Excel",
-                    data=r_ozet.content,
-                    file_name=f"mola_ozet_{st.session_state['baslangic']}_{st.session_state['bitis']}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                )
-        except Exception:
-            st.warning("Özet Excel oluşturulamadı.")
+    except Exception:
+        st.warning("Özet Excel oluşturulamadı.")
 
 with tab2:
     kisi_ozet = df.groupby(["ad_soyad", "gorev"]).agg(
@@ -674,10 +635,190 @@ with tab4:
     st.bar_chart(gorev_ozet.set_index("Görev")[["Toplam Aşım (dk)"]], color="#f59e0b")
 
 with tab3:
-    st.info("Aylık karşılaştırma için birden fazla güne ait veri seçin.")
-    asim_df = df[df["asim_dk"] > 0].groupby("gorev").agg(
-        Aşım=("asim_dk", lambda x: (x > 0).sum()),
-        ToplamAsim=("asim_dk", "sum"),
-        Anomali=("anomali", "sum"),
-    ).reset_index().rename(columns={"gorev": "Görev", "ToplamAsim": "Toplam Aşım (dk)"})
-    st.bar_chart(asim_df.set_index("Görev")[["Toplam Aşım (dk)"]], color="#ef4444")
+    g1, g2 = st.columns(2)
+
+    # --- Pasta: Vardiya bazlı aşım dağılımı ---
+    with g1:
+        st.markdown("**Vardiya Bazlı Aşım Dağılımı**")
+        vardiya_df = df[df["asim_dk"] > 0].groupby("vardiya").agg(
+            ToplamAsim=("asim_dk", "sum"),
+            KisiSayisi=("ad_soyad", "count"),
+        ).reset_index().rename(columns={"vardiya": "Vardiya", "ToplamAsim": "Toplam Aşım (dk)", "KisiSayisi": "Kişi Sayısı"})
+
+        if vardiya_df.empty:
+            st.info("Aşım kaydı bulunamadı.")
+        else:
+            fig_pasta = px.pie(
+                vardiya_df,
+                names="Vardiya",
+                values="Toplam Aşım (dk)",
+                color_discrete_sequence=["#ef4444", "#f59e0b", "#6366f1"],
+                hole=0.35,
+            )
+            fig_pasta.update_traces(textinfo="percent+label", textfont_size=13)
+            fig_pasta.update_layout(
+                margin=dict(t=20, b=20, l=20, r=20),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                font_color="#e5e7eb",
+                showlegend=True,
+                legend=dict(orientation="h", yanchor="bottom", y=-0.2),
+            )
+            st.plotly_chart(fig_pasta, use_container_width=True)
+
+    # --- Bar: Saatlik mola dağılımı ---
+    with g2:
+        st.markdown("**Saatlik Mola Dağılımı**")
+        veriler_lokal = st.session_state.get("veriler", [])
+        saatler = []
+        for v in veriler_lokal:
+            for h in v.get("hareketler", []):
+                if h.get("stip") == "mola" and h.get("sure", 0) > 0:
+                    try:
+                        saat = int(h["zaman"].split(":")[0])
+                        saatler.append(saat)
+                    except Exception:
+                        pass
+
+        if not saatler:
+            st.info("Saatlik dağılım için hareket verisi bulunamadı.")
+        else:
+            saat_df = pd.DataFrame({"Saat": saatler})
+            saat_say = saat_df.groupby("Saat").size().reset_index(name="Mola Sayısı")
+            saat_say["Saat"] = saat_say["Saat"].apply(lambda s: f"{s:02d}:00")
+
+            fig_bar = px.bar(
+                saat_say,
+                x="Saat",
+                y="Mola Sayısı",
+                color_discrete_sequence=["#6366f1"],
+            )
+            fig_bar.update_layout(
+                margin=dict(t=20, b=40, l=20, r=20),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                font_color="#e5e7eb",
+                xaxis=dict(showgrid=False),
+                yaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
+            )
+            st.plotly_chart(fig_bar, use_container_width=True)
+
+with tab5:
+    from sklearn.cluster import KMeans
+    from sklearn.preprocessing import StandardScaler
+
+    veriler_lokal = st.session_state.get("veriler", [])
+
+    # Hareket verilerinden kişi bazlı mola saati ortalaması çıkar
+    kisi_mola = {}
+    for v in veriler_lokal:
+        ad = v["ad_soyad"]
+        for h in v.get("hareketler", []):
+            if h.get("stip") == "mola" and h.get("sure", 0) > 0:
+                try:
+                    saat = int(h["zaman"].split(":")[0])
+                    dakika = int(h["zaman"].split(":")[1])
+                    zaman_dk = saat * 60 + dakika
+                    if ad not in kisi_mola:
+                        kisi_mola[ad] = {"zamanlar": [], "sureler": [], "gorev": v.get("gorev", "")}
+                    kisi_mola[ad]["zamanlar"].append(zaman_dk)
+                    kisi_mola[ad]["sureler"].append(h.get("sure", 0))
+                except Exception:
+                    pass
+
+    if len(kisi_mola) < 6:
+        st.info("Grup analizi için yeterli veri yok. Daha geniş bir tarih aralığı seçin.")
+    else:
+        # Özellik matrisi: ort mola saati, ort mola süresi, mola sayısı
+        kisiler = list(kisi_mola.keys())
+        X_grup = []
+        for ad in kisiler:
+            zamanlar = kisi_mola[ad]["zamanlar"]
+            sureler  = kisi_mola[ad]["sureler"]
+            X_grup.append([
+                sum(zamanlar) / len(zamanlar),   # ortalama mola başlangıç saati (dk)
+                sum(sureler)  / len(sureler),     # ortalama mola süresi
+                len(zamanlar),                    # mola sayısı
+            ])
+
+        X_np = np.array(X_grup)
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X_np)
+
+        # Grup sayısını otomatik belirle (3-6 arası)
+        n_kisi = len(kisiler)
+        n_grup = min(6, max(3, n_kisi // 15))
+
+        kmeans = KMeans(n_clusters=n_grup, random_state=42, n_init=10)
+        etiketler = kmeans.fit_predict(X_scaled)
+
+        # Grupları oluştur
+        gruplar = {}
+        for i, ad in enumerate(kisiler):
+            g = int(etiketler[i])
+            if g not in gruplar:
+                gruplar[g] = []
+            gruplar[g].append({
+                "ad": ad,
+                "ort_saat": X_grup[i][0],
+                "ort_sure": X_grup[i][1],
+                "mola_sayisi": X_grup[i][2],
+                "gorev": kisi_mola[ad]["gorev"],
+                "zamanlar": kisi_mola[ad]["zamanlar"],
+            })
+
+        # Grupları ortalama mola saatine göre sırala
+        gruplar_sirali = sorted(gruplar.values(), key=lambda g: sum(k["ort_saat"] for k in g) / len(g))
+
+        renk_paleti = ["#6366f1", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#06b6d4"]
+
+        for g_idx, grup_kisiler in enumerate(gruplar_sirali):
+            ort_saat_dk = sum(k["ort_saat"] for k in grup_kisiler) / len(grup_kisiler)
+            ort_sure    = sum(k["ort_sure"]  for k in grup_kisiler) / len(grup_kisiler)
+            saat_fmt    = f"{int(ort_saat_dk)//60:02d}:{int(ort_saat_dk)%60:02d}"
+            renk        = renk_paleti[g_idx % len(renk_paleti)]
+
+            with st.expander(
+                f"Grup {g_idx+1}  ·  {len(grup_kisiler)} kişi  ·  Ort. mola saati {saat_fmt}  ·  Ort. süre {int(ort_sure)} dk",
+                expanded=(g_idx == 0),
+            ):
+                sol, sag = st.columns([1, 2])
+
+                # Kişi listesi
+                with sol:
+                    st.markdown("**Kişiler**")
+                    for k in sorted(grup_kisiler, key=lambda x: x["ad"]):
+                        st.markdown(
+                            f"<div style='padding:3px 0;font-size:13px'>● {k['ad']}"
+                            f"<span style='opacity:0.5;font-size:11px;margin-left:8px'>{k['gorev']}</span></div>",
+                            unsafe_allow_html=True,
+                        )
+
+                # Ortak mola saatleri grafiği
+                with sag:
+                    st.markdown("**Mola Saati Dağılımı**")
+                    tum_zamanlar = []
+                    for k in grup_kisiler:
+                        tum_zamanlar.extend(k["zamanlar"])
+
+                    if tum_zamanlar:
+                        saat_labels = [f"{z//60:02d}:{z%60:02d}" for z in tum_zamanlar]
+                        saat_df_g = pd.DataFrame({"Saat": [f"{z//60:02d}:00" for z in tum_zamanlar]})
+                        saat_say_g = saat_df_g.groupby("Saat").size().reset_index(name="Mola Sayısı")
+
+                        fig_g = px.bar(
+                            saat_say_g,
+                            x="Saat",
+                            y="Mola Sayısı",
+                            color_discrete_sequence=[renk],
+                        )
+                        fig_g.update_layout(
+                            margin=dict(t=10, b=30, l=10, r=10),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)",
+                            font_color="#e5e7eb",
+                            xaxis=dict(showgrid=False),
+                            yaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
+                            height=220,
+                        )
+                        st.plotly_chart(fig_g, use_container_width=True)

@@ -69,9 +69,16 @@ MOLA_LIMIT_NORMAL_BAKIM = 60   # normal çıkış
 MOLA_LIMIT_MESAI_BAKIM  = 90   # mesai yapan
 
 
+# Bakım/elektrik kategorisinden çıkarılacak istisnalar
+BAKIM_ELEKTRIK_ISTISNALAR = [
+    "OTOMASYON",
+]
+
 def is_bakim_elektrik(gorev: str) -> bool:
     """Görevin bakım/elektrik kategorisinde olup olmadığını kontrol eder."""
     gorev_upper = gorev.upper().strip()
+    if any(istisna in gorev_upper for istisna in BAKIM_ELEKTRIK_ISTISNALAR):
+        return False
     return any(g in gorev_upper for g in BAKIM_ELEKTRIK_GOREVLER)
 
 # DÜZELTME #1: Değer dakika cinsinden (önceden 4/60 = 0.066 dk idi — yanlış birim).
@@ -85,7 +92,7 @@ VARDIYALAR = [
     {"ad": "Gece",  "baslangic": time(0, 0),  "bitis": time(8, 0),   "mesai_esigi": time(8, 30)},
 ]
 
-MOLA_LIMIT_NORMAL = 40  # dk — normal çıkış
+MOLA_LIMIT_NORMAL = 45  # dk — normal çıkış
 MOLA_LIMIT_MESAI  = 60  # dk — mesai yapan
 
 
@@ -113,7 +120,7 @@ def vardiya_bul(giris_saati) -> Optional[dict]:
 def mola_limiti_hesapla(cikis_saati, vardiya: Optional[dict], gorev: str = "") -> int:
     """
     Çıkış saatine, vardiyaya ve göreve göre mola limitini döner.
-    Normal çıkış → 40 dk, Mesai → 60 dk
+    Normal çıkış → 45 dk, Mesai → 60 dk
     Bakım/Elektrik: Normal → 60 dk, Mesai → 90 dk
 
     Gündüz: bitiş 16:10, mesai eşiği 16:40

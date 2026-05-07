@@ -7,12 +7,12 @@ from pydantic import BaseModel
 from typing import List, Optional
 
 from core.database import fetch_raw_records, test_connection
-from core.hesaplama import ham_veri_isle, mola_hesapla, excel_hazirla, excel_hazirla_detay, hareket_listesi_olustur
+from core.hesaplama import ham_veri_isle, mola_hesapla, excel_hazirla, hareket_listesi_olustur
 
 app = FastAPI(
     title="PDKS Mola Analiz API",
     description="Meyer PDKS verilerini çekip mola aşımlarını analiz eder",
-    version="2.4.0",
+    version="2.5.0",
 )
 
 
@@ -21,23 +21,6 @@ def saglik_kontrol():
     db_durum = test_connection()
     return {"durum": "aktif", "veritabani": "bağlı" if db_durum else "bağlantı hatası"}
 
-
-class GorevListeIstek(BaseModel):
-    baslangic_tarih: str
-    bitis_tarih: str
-
-
-@app.post("/gorevler", response_model=List[str])
-def gorev_listesi_getir(istek: GorevListeIstek):
-    """Verilen tarih aralığındaki tüm benzersiz görev adlarını döner."""
-    try:
-        df = fetch_raw_records(istek.baslangic_tarih, istek.bitis_tarih)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Veritabanı hatası: {e}")
-    if df.empty:
-        return []
-    gorevler = sorted(df["Gorev"].dropna().unique().tolist())
-    return gorevler
 
 
 class AnalizIstek(BaseModel):
@@ -69,14 +52,25 @@ def analiz_yap(istek: AnalizIstek):
     df_islenmis = ham_veri_isle(df_ham)
     sonuclar = mola_hesapla(df_islenmis)
 
+    # PersonelID → ad_soyad eşlemesi (tek seferde)
+    pid_map = (
+        df_islenmis[["personel_id", "ad", "soyad"]]
+        .drop_duplicates("personel_id")
+        .set_index("personel_id")
+    )
+
     sonuc_listesi = []
     for s in sonuclar:
         d = s.model_dump()
+
+        # ad_soyad + tarih ile personel_id bul
         eslesme = df_islenmis[
             (df_islenmis["ad"].str.strip() + " " + df_islenmis["soyad"].str.strip()).str.upper() == s.ad_soyad
         ]
         pid = eslesme["personel_id"].iloc[0] if not eslesme.empty else None
-        d["hareketler"] = hareket_listesi_olustur(df_ham, pid) if pid is not None else []
+
+        # Sadece ilgili günün hareketlerini döndür (tarih parametresi yeni eklendi)
+        d["hareketler"] = hareket_listesi_olustur(df_ham, pid, tarih=s.tarih) if pid is not None else []
         sonuc_listesi.append(d)
 
     return sonuc_listesi
@@ -108,35 +102,5 @@ def analiz_excel_ozet(istek: AnalizIstek, background_tasks: BackgroundTasks):
     return FileResponse(
         path=tmp.name,
         filename=f"mola_ozet_{istek.baslangic_tarih}_{istek.bitis_tarih}.xlsx",
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
-
-@app.post("/analiz/excel-detay")
-def analiz_excel_detay(istek: AnalizIstek, background_tasks: BackgroundTasks):
-    """Detaylı Excel — İK'nın alıştığı format, satır satır giriş/çıkış"""
-    try:
-        df_ham = fetch_raw_records(istek.baslangic_tarih, istek.bitis_tarih)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Veritabanı hatası: {e}")
-
-    if df_ham.empty:
-        raise HTTPException(status_code=404, detail="Kayıt bulunamadı")
-
-    df_ham = _filtrele(df_ham, istek.secili_gorevler)
-    if df_ham.empty:
-        raise HTTPException(status_code=404, detail="Seçilen görevlerde kayıt bulunamadı")
-
-    df_islenmis = ham_veri_isle(df_ham)
-    sonuclar = mola_hesapla(df_islenmis)
-
-    tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
-    tmp.close()
-    excel_hazirla_detay(df_ham, sonuclar, tmp.name)
-    background_tasks.add_task(os.unlink, tmp.name)
-
-    return FileResponse(
-        path=tmp.name,
-        filename=f"mola_detay_{istek.baslangic_tarih}_{istek.bitis_tarih}.xlsx",
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
