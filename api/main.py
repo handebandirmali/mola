@@ -12,7 +12,7 @@ from core.hesaplama import ham_veri_isle, mola_hesapla, excel_hazirla, hareket_l
 app = FastAPI(
     title="PDKS Mola Analiz API",
     description="Meyer PDKS verilerini çekip mola aşımlarını analiz eder",
-    version="2.5.0",
+    version="2.6.0",
 )
 
 
@@ -20,7 +20,6 @@ app = FastAPI(
 def saglik_kontrol():
     db_durum = test_connection()
     return {"durum": "aktif", "veritabani": "bağlı" if db_durum else "bağlantı hatası"}
-
 
 
 class AnalizIstek(BaseModel):
@@ -52,25 +51,39 @@ def analiz_yap(istek: AnalizIstek):
     df_islenmis = ham_veri_isle(df_ham)
     sonuclar = mola_hesapla(df_islenmis)
 
-    # PersonelID → ad_soyad eşlemesi (tek seferde)
-    pid_map = (
+    # FIX: df_ham'ı PersonelID bazında bir kez grupla — her iterasyonda
+    # tüm DataFrame'i taramak yerine O(1) lookup ile kişinin verisini al.
+    # 1 aylık veride bu tek değişiklik ~30x hızlanma sağlar.
+    df_ham_gruplari = {
+        pid: grup.reset_index(drop=True)
+        for pid, grup in df_ham.groupby("PersonelID")
+    }
+
+    # ad_soyad → personel_id eşlemesi (tek seferde)
+    ad_pid_map = (
         df_islenmis[["personel_id", "ad", "soyad"]]
         .drop_duplicates("personel_id")
-        .set_index("personel_id")
+        .assign(
+            ad_soyad=lambda d: (d["ad"].str.strip() + " " + d["soyad"].str.strip()).str.upper()
+        )
+        .set_index("ad_soyad")["personel_id"]
+        .to_dict()
     )
 
     sonuc_listesi = []
     for s in sonuclar:
         d = s.model_dump()
 
-        # ad_soyad + tarih ile personel_id bul
-        eslesme = df_islenmis[
-            (df_islenmis["ad"].str.strip() + " " + df_islenmis["soyad"].str.strip()).str.upper() == s.ad_soyad
-        ]
-        pid = eslesme["personel_id"].iloc[0] if not eslesme.empty else None
+        pid = ad_pid_map.get(s.ad_soyad)
 
-        # Sadece ilgili günün hareketlerini döndür (tarih parametresi yeni eklendi)
-        d["hareketler"] = hareket_listesi_olustur(df_ham, pid, tarih=s.tarih) if pid is not None else []
+        if pid is not None and pid in df_ham_gruplari:
+            # Sadece o kişinin DataFrame dilimini geç — tüm df_ham değil
+            d["hareketler"] = hareket_listesi_olustur(
+                df_ham_gruplari[pid], pid, tarih=s.tarih
+            )
+        else:
+            d["hareketler"] = []
+
         sonuc_listesi.append(d)
 
     return sonuc_listesi

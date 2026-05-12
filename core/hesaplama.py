@@ -3,7 +3,7 @@ import numpy as np
 from datetime import timedelta
 from typing import List
 from sklearn.ensemble import IsolationForest
-from core.models import MolaSonucu, CiftOkutma, gorev_mola_limiti, CIFT_OKUTMA_ESIGI_DK, vardiya_bul, mola_limiti_hesapla
+from core.models import MolaSonucu, CiftOkutma, CIFT_OKUTMA_ESIGI_DK, vardiya_bul, mola_limiti_hesapla
 
 
 def cift_okutma_tespit(satirlar: pd.DataFrame) -> List[CiftOkutma]:
@@ -15,7 +15,6 @@ def cift_okutma_tespit(satirlar: pd.DataFrame) -> List[CiftOkutma]:
     if len(satirlar) < 2:
         return []
 
-    # Vektörel: shift ile önceki satırlarla karşılaştır
     z       = satirlar["zaman"]
     tip     = satirlar["GirisCikisTipi"]
     gun     = z.dt.date
@@ -35,6 +34,7 @@ def cift_okutma_tespit(satirlar: pd.DataFrame) -> List[CiftOkutma]:
         CiftOkutma(
             zaman=row["zaman"].strftime("%H:%M"),
             tip="giris" if row["GirisCikisTipi"] == 1 else "cikis",
+            tarih=row["zaman"].strftime("%Y-%m-%d"),
         )
         for _, row in hits.iterrows()
     ]
@@ -74,9 +74,6 @@ def ham_veri_isle(df: pd.DataFrame) -> pd.DataFrame:
 
     Gece vardiyası geçişi (23:xx -> 00:xx) otomatik düzeltilir.
     Çift okutmalar (CIFT_OKUTMA_ESIGI_DK eşiği) atlanır ama kaydedilir.
-
-    PERFORMANS: Ham veri gruptan sonra vektörel shift+mask kullanılıyor;
-    büyük aylık veri setlerinde ~10× hızlanma sağlar.
     """
     df = df.copy()
     df["zaman"] = pd.to_datetime(df["GirisCikisZamani"])
@@ -84,22 +81,16 @@ def ham_veri_isle(df: pd.DataFrame) -> pd.DataFrame:
 
     tum_kayitlar = []
 
-    # groupby sonrası her grup küçük olduğu için döngü hızlıdır.
-    for pid, grup in df.groupby("PersonelID", sort=False):
+    df["gun"] = df["zaman"].dt.date
+    for (pid, gun), grup in df.groupby(["PersonelID", "gun"], sort=False):
         satirlar = grup.reset_index(drop=True)
+
         cift_listesi = cift_okutma_tespit(satirlar)
 
         temiz_df = _temizle_grup(satirlar)
         if len(temiz_df) < 2:
             continue
 
-        # ---- Vektörel periyot hesabı ----
-        z1   = temiz_df["zaman"].values
-        z2   = temiz_df["zaman"].shift(-1).values          # sonraki zaman
-        tip1 = temiz_df["GirisCikisTipi"].values
-        tip2 = temiz_df["GirisCikisTipi"].shift(-1).values
-
-        # Pandas Timestamp/numpy datetime64 karışıklığını önle
         temiz_pd = temiz_df.copy()
         temiz_pd["zaman_next"] = temiz_pd["zaman"].shift(-1)
         temiz_pd["tip_next"]   = temiz_pd["GirisCikisTipi"].shift(-1)
@@ -115,11 +106,9 @@ def ham_veri_isle(df: pd.DataFrame) -> pd.DataFrame:
 
         temiz_pd["sure_dk"] = temiz_pd["sure_sn"] / 60
 
-        # Tip belirleme
         c_mask = (temiz_pd["GirisCikisTipi"] == 1) & (temiz_pd["tip_next"] == 2)
         m_mask = (temiz_pd["GirisCikisTipi"] == 2) & (temiz_pd["tip_next"] == 1)
 
-        # Geçersiz süreleri filtrele
         valid = (temiz_pd["sure_dk"] > 0) & (temiz_pd["sure_dk"] <= 1440)
 
         calisma = temiz_pd[c_mask & valid].copy()
@@ -164,11 +153,9 @@ def mola_hesapla(df_islenmis: pd.DataFrame) -> List[MolaSonucu]:
     df["gun"] = df["giris"].dt.date
 
     for (pid, gorev, gun), grup in df.groupby(["personel_id", "gorev", "gun"]):
-        # Saniye hassasiyetiyle topla, sonra dakikaya yuvarla
         calisma_dk = round(grup[grup["tip"] == "calisma"]["sure_dk"].sum())
         mola_dk = round(grup[grup["tip"] == "mola"]["sure_dk"].sum())
 
-        # Vardiya tespiti: periyotlar arası 240 dk+ boşluk = vardiya geçişi.
         calisma_satirlari = grup[grup["tip"] == "calisma"].sort_values("giris")
         tum_satirlar = grup.sort_values("giris").reset_index(drop=True)
         vardiya_baslangic = None
@@ -196,9 +183,14 @@ def mola_hesapla(df_islenmis: pd.DataFrame) -> List[MolaSonucu]:
             grup.iloc[0]["ad"].strip() + " " + grup.iloc[0]["soyad"].strip()
         ).upper()
 
-        # Çift okutma: ilk satırdan al, zaman+tip bazında deduplikasyon yap
-        ham_liste = grup.iloc[0].get("cift_okutma_listesi", [])
-        ham_liste = ham_liste if isinstance(ham_liste, list) else []
+        # Çift okutmayı sadece o günün tarihine göre filtrele
+        gun_str = str(gun)
+        ham_liste = []
+        for _, satir in grup.iterrows():
+            liste = satir.get("cift_okutma_listesi", [])
+            if isinstance(liste, list):
+                ham_liste.extend([c for c in liste if c.tarih == gun_str])
+
         goruldu = set()
         cift_listesi: List[CiftOkutma] = []
         for c in ham_liste:
@@ -234,7 +226,6 @@ def mola_hesapla(df_islenmis: pd.DataFrame) -> List[MolaSonucu]:
             )
         )
 
-    # --- Isolation Forest ile anomali tespiti ---
     sonuclar = isolation_forest_uygula(sonuclar)
 
     return sonuclar
@@ -247,16 +238,15 @@ def isolation_forest_uygula(sonuclar: List[MolaSonucu]) -> List[MolaSonucu]:
     istatistiksel olarak sapan kayıtları tespit eder.
     """
     if len(sonuclar) < 10:
-        return sonuclar  # Çok az veri varsa model anlamsız
+        return sonuclar
 
-    # Özellik matrisi oluştur
     X = np.array([
         [
             s.calisma_dk,
             s.mola_dk,
             s.asim_dk,
-            s.mola_dk / max(s.calisma_dk, 1),   # mola/çalışma oranı
-            s.mola_dk / max(s.izin_verilen_mola_dk, 1),  # limit doluluk oranı
+            s.mola_dk / max(s.calisma_dk, 1),
+            s.mola_dk / max(s.izin_verilen_mola_dk, 1),
             1 if s.cift_okutma else 0,
         ]
         for s in sonuclar
@@ -264,20 +254,19 @@ def isolation_forest_uygula(sonuclar: List[MolaSonucu]) -> List[MolaSonucu]:
 
     model = IsolationForest(
         n_estimators=100,
-        contamination=0.05,  # Verinin %5'i anomali bekleniyor
+        contamination=0.05,
         random_state=42,
     )
-    tahminler = model.fit_predict(X)   # -1 = anomali, 1 = normal
-    skorlar   = model.score_samples(X) # Düşük skor = daha anormal
+    tahminler = model.fit_predict(X)
 
     for i, s in enumerate(sonuclar):
         if tahminler[i] == -1 and not s.anomali:
-            # Mola/çalışma oranına göre açıklama seç
-            oran = s.mola_dk / max(s.calisma_dk, 1)
             if s.calisma_dk == 0:
                 aciklama = "Calisma kaydi yok, mola kaydi var"
-            else:
+            elif s.mola_dk > s.calisma_dk:
                 aciklama = "Mola suresi calisma suresini asiyor"
+            else:
+                aciklama = "Istatistiksel anomali tespit edildi"
             sonuclar[i] = s.model_copy(update={
                 "anomali": True,
                 "anomali_aciklama": aciklama,
@@ -357,13 +346,13 @@ def excel_hazirla(sonuclar: List[MolaSonucu], kaydet_yolu: str) -> None:
 def hareket_listesi_olustur(df_ham: pd.DataFrame, personel_id: int, tarih: str = None) -> list:
     """
     Ham veriden tek kişinin giriş/çıkış timeline'ını üretir.
+    df_ham zaten tek kişinin verisi olarak geçirilmeli (main.py'deki df_ham_gruplari[pid]).
     tarih (YYYY-MM-DD) verilirse sadece o günün kayıtlarını döner.
     Detay paneli için kullanılır.
     """
-    df = df_ham[df_ham["PersonelID"] == personel_id].copy()
+    df = df_ham.copy()
     df["zaman"] = pd.to_datetime(df["GirisCikisZamani"])
 
-    # Tarih filtresi — aylık veride tıklanan günü göster
     if tarih:
         df = df[df["zaman"].dt.date.astype(str) == tarih]
 
@@ -410,7 +399,9 @@ def hareket_listesi_olustur(df_ham: pd.DataFrame, personel_id: int, tarih: str =
 
 def excel_hazirla_detay(df_ham: pd.DataFrame, sonuclar: List[MolaSonucu], kaydet_yolu: str) -> None:
     """
-    İK'nın alıştığı formatta Excel raporu üretir.
+    İK'nın alıştığı formatta detaylı Excel raporu üretir.
+    Sütun sırası: Ad | Soyad | Tarih | Giriş | Çıkış | Çalışma Süre | Ara Süre | Görev
+    Özet satır F (Çalışma Süre) ve G (Ara Süre) sütunlarına yazılır.
     """
     from openpyxl import Workbook
     from openpyxl.styles import PatternFill, Font, Alignment
@@ -431,6 +422,7 @@ def excel_hazirla_detay(df_ham: pd.DataFrame, sonuclar: List[MolaSonucu], kaydet
     ws["A1"].fill = baslik_fill
     ws["A1"].alignment = Alignment(horizontal="center")
 
+    # Sütun sırası: A=Ad, B=Soyad, C=Tarih, D=Giriş, E=Çıkış, F=Çalışma Süre, G=Ara Süre, H=Görev
     ws.append(["Ad", "Soyad", "Tarih", "Giriş", "Çıkış", "Çalışma Süre", "Ara Süre", "Görev"])
     for cell in ws[2]:
         cell.font = Font(bold=True)
@@ -479,6 +471,7 @@ def excel_hazirla_detay(df_ham: pd.DataFrame, sonuclar: List[MolaSonucu], kaydet
 
             if tip1 == 1 and tip2 == 2:
                 toplam_calisma_dk += sure_dk
+                # A=Ad, B=Soyad, C=Tarih, D=Giriş, E=Çıkış, F=Çalışma Süre, G=Ara Süre, H=Görev
                 ws.append([ad, soyad, tarih, giris_str, cikis_str,
                            dk_fmt(sure_dk), "00:00", gorev])
             elif tip1 == 2 and tip2 == 1:
@@ -486,10 +479,11 @@ def excel_hazirla_detay(df_ham: pd.DataFrame, sonuclar: List[MolaSonucu], kaydet
                 ws.append([ad, soyad, tarih, giris_str, cikis_str,
                            "00:00", dk_fmt(sure_dk), gorev])
 
-        ws.append([None, None,
+        # Özet satır: F=toplam çalışma, G=toplam mola (diğer sütunlar boş)
+        ws.append([None, None, None, None, None,
                    dk_fmt(toplam_calisma_dk),
                    dk_fmt(toplam_mola_dk),
-                   None, None, None, None])
+                   None])
         ozet_row = ws.max_row
 
         if sonuc:

@@ -17,6 +17,7 @@ class KartKaydi(BaseModel):
 class CiftOkutma(BaseModel):
     zaman: str
     tip: str  # "giris" veya "cikis"
+    tarih: Optional[str] = None  # "2025-02-19" — günlük filtreleme için
 
 
 class MolaSonucu(BaseModel):
@@ -42,13 +43,6 @@ class MolaSonucu(BaseModel):
         return f"{self.mola_dk // 60:02d}:{self.mola_dk % 60:02d}"
 
 
-# Görev bazlı izin verilen mola sınırları (dakika)
-MOLA_LIMITLERI: Dict[str, int] = {
-    "PAKETLEME": 60,
-    "ÖN TASNİF": 90,
-    "KALİTE GÜVENCE": 120,
-}
-
 # Bakım ve elektrikçi görevleri — bu kişiler ayrı mola limitine tabidir
 BAKIM_ELEKTRIK_GOREVLER = [
     "BAKIM",
@@ -64,15 +58,15 @@ BAKIM_ELEKTRIK_GOREVLER = [
     "BAKIM TEKNISYENI",
 ]
 
-# Bakım/elektrik için mola limitleri (dk)
-MOLA_LIMIT_NORMAL_BAKIM = 60   # normal çıkış
-MOLA_LIMIT_MESAI_BAKIM  = 90   # mesai yapan
-
-
 # Bakım/elektrik kategorisinden çıkarılacak istisnalar
 BAKIM_ELEKTRIK_ISTISNALAR = [
     "OTOMASYON",
 ]
+
+# Bakım/elektrik için mola limitleri (dk)
+MOLA_LIMIT_NORMAL_BAKIM = 60   # normal çıkış
+MOLA_LIMIT_MESAI_BAKIM  = 90   # mesai yapan
+
 
 def is_bakim_elektrik(gorev: str) -> bool:
     """Görevin bakım/elektrik kategorisinde olup olmadığını kontrol eder."""
@@ -81,32 +75,29 @@ def is_bakim_elektrik(gorev: str) -> bool:
         return False
     return any(g in gorev_upper for g in BAKIM_ELEKTRIK_GOREVLER)
 
-# DÜZELTME #1: Değer dakika cinsinden (önceden 4/60 = 0.066 dk idi — yanlış birim).
+
 # Çift okutma eşiği: aynı tipte iki kayıt bu süre (dakika) içindeyse çift okutma.
-CIFT_OKUTMA_ESIGI_DK: float = 4 / 60  # 4 saniye
+# 4 saniye = 4/60 dakika
+CIFT_OKUTMA_ESIGI_DK: float = 4 / 60
 
 # Vardiya tanımları
+# ad değerleri: "Gündüz", "Ara", "Gece" — uygulama genelinde bu isimler kullanılır
 VARDIYALAR = [
     {"ad": "Gündüz", "baslangic": time(8, 0),  "bitis": time(16, 10), "mesai_esigi": time(16, 40)},
-    {"ad": "Ara",  "baslangic": time(16, 0), "bitis": time(0, 30),  "mesai_esigi": time(1,  0)},
-    {"ad": "Gece",  "baslangic": time(0, 0),  "bitis": time(8, 0),   "mesai_esigi": time(8, 30)},
+    {"ad": "Ara",   "baslangic": time(16, 0), "bitis": time(0, 30),  "mesai_esigi": time(1,  0)},
+    {"ad": "Gece",   "baslangic": time(0, 0),  "bitis": time(8, 0),   "mesai_esigi": time(8, 30)},
 ]
 
 MOLA_LIMIT_NORMAL = 45  # dk — normal çıkış
 MOLA_LIMIT_MESAI  = 60  # dk — mesai yapan
 
 
-def gorev_mola_limiti(gorev: str) -> int:
-    """Varsayılan limit — vardiya bazlı hesaplama hesaplama.py'de yapılır."""
-    return MOLA_LIMIT_NORMAL
-
-
 def vardiya_bul(giris_saati) -> Optional[dict]:
     """
     Giriş saatine göre hangi vardiyada olduğunu döner.
-    Gündüz: 07:30 - 15:59
-    Ara:    15:30 - 23:59
-    Gece:   23:30 - 07:59
+    Gündüz: 07:30 - 15:29
+    Ara:   15:30 - 23:29
+    Gece:   23:30 - 07:29
     """
     t = giris_saati.time() if hasattr(giris_saati, 'time') else giris_saati
     if time(7, 30) <= t < time(15, 30):
@@ -124,8 +115,8 @@ def mola_limiti_hesapla(cikis_saati, vardiya: Optional[dict], gorev: str = "") -
     Bakım/Elektrik: Normal → 60 dk, Mesai → 90 dk
 
     Gündüz: bitiş 16:10, mesai eşiği 16:40
-    Ara   : bitiş 00:30, mesai eşiği 01:00  (gece yarısı geçişi için datetime kullanılır)
-    Gece : bitiş 08:00, mesai eşiği 08:30
+    Ara  : bitiş 00:30, mesai eşiği 01:00  (gece yarısı geçişi için datetime kullanılır)
+    Gece  : bitiş 08:00, mesai eşiği 08:30
     """
     bakim = is_bakim_elektrik(gorev)
     limit_normal = MOLA_LIMIT_NORMAL_BAKIM if bakim else MOLA_LIMIT_NORMAL

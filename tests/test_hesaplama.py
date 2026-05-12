@@ -3,7 +3,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from core.hesaplama import ham_veri_isle, mola_hesapla, cift_okutma_tespit
-from core.models import gorev_mola_limiti, CIFT_OKUTMA_ESIGI_DK
+from core.models import CIFT_OKUTMA_ESIGI_DK
 
 
 def ornek_df(kayitlar: list) -> pd.DataFrame:
@@ -71,14 +71,13 @@ def test_mola_mesai_cikis():
 
 def test_cift_okutma_tespit():
     """
-    CIFT_OKUTMA_ESIGI_DK (3 dk) içinde aynı tipte iki kayıt → çift okutma.
-    DÜZELTME: Önceki testte 1 dk fark kullanılıyordu; eşik 4/60 ≈ 0.066 dk
-    olduğu için test zaten başarısız oluyordu. Eşik artık 3 dk, test buna göre.
+    CIFT_OKUTMA_ESIGI_DK (4 saniye = 4/60 dk) içinde aynı tipte iki kayıt → çift okutma.
+    2 saniyelik fark eşik içinde olduğu için çift okutma sayılmalı.
     """
     df = ornek_df([
-        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00", 1),
-        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 08:02", 1),  # 2 dk → eşik içi
-        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 12:00", 2),
+        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00:00", 1),
+        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00:02", 1),  # 2 sn → eşik içi
+        (4, "Zehra", "Maviş", "PAKETLEME İŞÇİSİ", "2025-02-19 12:00:00", 2),
     ])
     islenmis = ham_veri_isle(df)
     sonuclar = mola_hesapla(islenmis)
@@ -90,7 +89,7 @@ def test_cift_okutma_tespit():
 def test_cift_okutma_esik_disi():
     """
     CIFT_OKUTMA_ESIGI_DK'dan fazla arayla gelen aynı tip kayıt → çift okutma DEĞİL.
-    DÜZELTME: Eşik 3 dk; 10 dk fark açıkça eşik dışı.
+    10 dakikalık fark açıkça eşik (4 saniye) dışı.
     """
     df = ornek_df([
         (5, "Ali", "Demir", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00", 1),
@@ -103,26 +102,21 @@ def test_cift_okutma_esik_disi():
 
 
 def test_cift_okutma_sinir():
-    """Tam eşikte (CIFT_OKUTMA_ESIGI_DK dk fark) → çift okutma SAYILMAMALI (eşik dahil değil)."""
-    fark_dk = int(CIFT_OKUTMA_ESIGI_DK)
-    t2 = f"2025-02-19 08:{fark_dk:02d}"
+    """Tam eşikte (4 saniye fark) → çift okutma SAYILMALI (<=  eşik dahil)."""
     df = ornek_df([
-        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00", 1),
-        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", t2, 1),
-        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", "2025-02-19 12:00", 2),
+        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00:00", 1),
+        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", "2025-02-19 08:00:04", 1),  # tam 4 sn = eşik
+        (6, "Test", "Kişi", "PAKETLEME İŞÇİSİ", "2025-02-19 12:00:00", 2),
     ])
     islenmis = ham_veri_isle(df)
     sonuclar = mola_hesapla(islenmis)
-    # Tam eşikte (<=) çift okutma sayılır — fark_dk <= CIFT_OKUTMA_ESIGI_DK
     assert sonuclar[0].cift_okutma == True
 
 
 def test_gorev_limitleri():
-    """Tüm görevler için temel limit 45 dk — vardiya bazlı hesaplanıyor."""
-    assert gorev_mola_limiti("PAKETLEME İŞÇİSİ") == 45
-    assert gorev_mola_limiti("ÖN TASNİF İŞÇİ") == 45
-    assert gorev_mola_limiti("KALİTE GÜVENCE ELEMANI") == 45
-    assert gorev_mola_limiti("BİLİNMEYEN GÖREV") == 45
+    """Tüm görevler için temel limit 45 dk."""
+    from core.models import MOLA_LIMIT_NORMAL
+    assert MOLA_LIMIT_NORMAL == 45
 
 
 def test_vardiya_normal_cikis():
@@ -134,7 +128,7 @@ def test_vardiya_normal_cikis():
         h, m = map(int, cikis_saat.split(":"))
         cikis = datetime(2025, 2, 19, h, m)
         v = vardiya_bul(giris)
-        assert v is not None and v["ad"] == "Sabah"
+        assert v is not None and v["ad"] == "Gündüz"
         assert mola_limiti_hesapla(cikis, v) == 45, f"{cikis_saat} mesai sayılmamalı"
 
 
@@ -152,15 +146,13 @@ def test_vardiya_mesai_cikis():
 
 def test_ogle_vardiyasi_mesai():
     """
-    Öğle vardiyası mesai: çıkış 01:00'ı geçiyorsa mesai → 60 dk limit.
-    DÜZELTME: Önceki time() karşılaştırması gece yarısını geçen aralıkta
-    yanlış sonuç veriyordu. datetime tabanlı karşılaştırma ile doğrulandı.
+    Ara vardiyası mesai: çıkış 01:00'ı geçiyorsa mesai → 60 dk limit.
     """
     from core.models import vardiya_bul, mola_limiti_hesapla
     from datetime import datetime
     giris = datetime(2025, 2, 19, 16, 0)
     v = vardiya_bul(giris)
-    assert v is not None and v["ad"] == "Öğle"
+    assert v is not None and v["ad"] == "Ara"
     # 01:15 — eşik 01:00'ı geçiyor → mesai
     cikis_mesai = datetime(2025, 2, 20, 1, 15)
     assert mola_limiti_hesapla(cikis_mesai, v) == 60
@@ -172,8 +164,6 @@ def test_ogle_vardiyasi_mesai():
 def test_cok_gunluk_sonuc_dict():
     """
     Aynı kişinin iki farklı günü → her gün için ayrı MolaSonucu üretilmeli.
-    DÜZELTME: Eski sonuc_dict = {ad_soyad: s} yapısında ikinci gün
-    birincinin üzerine yazılıyordu.
     """
     df = ornek_df([
         # Gün 1

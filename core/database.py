@@ -5,9 +5,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 from typing import Optional
 import pandas as pd
-import hashlib
-import pickle
-import os
 import time
 from config import get_settings
 
@@ -19,9 +16,9 @@ TUM_TERMINALLER = GIRIS_TERMINALLER + CIKIS_TERMINALLER
 
 _engine: Optional[Engine] = None
 
-# Basit bellek önbelleği — aynı tarih aralığı tekrar istenirse DB'ye gitme
+# Bellek önbelleği — aynı tarih aralığı tekrar istenirse DB'ye gitme
 _cache: dict = {}
-CACHE_TTL_SANIYE = 300  # 5 dakika
+CACHE_TTL_SANIYE = 600  # 10 dakika (eski: 5 dk — aylık sorgularda ilk istek yavaş olmasın)
 
 
 def get_engine() -> Engine:
@@ -32,7 +29,7 @@ def get_engine() -> Engine:
             pool_pre_ping=True,
             pool_size=10,
             max_overflow=20,
-            pool_timeout=30,
+            pool_timeout=60,   # FIX: 30 → 60 sn — aylık büyük sorgularda bağlantı beklemesi
             pool_recycle=1800,
         )
     return _engine
@@ -51,7 +48,7 @@ def test_connection() -> bool:
 def fetch_raw_records(start_date: str, end_date: str) -> pd.DataFrame:
     """
     Pool ve Sicil tablolarından ham giriş/çıkış kayıtlarını çeker.
-    Sonuçlar 5 dakika önbellekte tutulur — aynı tarih tekrar istenirse DB'ye gitmez.
+    Sonuçlar 10 dakika önbellekte tutulur — aynı tarih tekrar istenirse DB'ye gitmez.
     """
     cache_key = f"{start_date}_{end_date}"
     now = time.time()

@@ -344,7 +344,7 @@ if "df" not in st.session_state:
 df = st.session_state["df"]
 veriler = st.session_state["veriler"]
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["📋 Analiz", "👤 Kişi Özeti", "📊 Görev Özeti", "📈 Grafik", "🔵 Grup Analizi"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["📋 Analiz", "👤 Kişi Özeti", "📈 Grafik", "📊 Görev Özeti",  "🔵 Grup Analizi"])
 
 with tab1:
     c1, c2, c3, c4, c5 = st.columns(5)
@@ -802,7 +802,6 @@ with tab5:
                         tum_zamanlar.extend(k["zamanlar"])
 
                     if tum_zamanlar:
-                        saat_labels = [f"{z//60:02d}:{z%60:02d}" for z in tum_zamanlar]
                         saat_df_g = pd.DataFrame({"Saat": [f"{z//60:02d}:00" for z in tum_zamanlar]})
                         saat_say_g = saat_df_g.groupby("Saat").size().reset_index(name="Mola Sayısı")
 
